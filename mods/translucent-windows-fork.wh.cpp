@@ -384,6 +384,10 @@ std::mutex g_rainbowWindowsMutex;
 std::unordered_set<HWND> g_rainbowWindows;
 
 thread_local BOOL g_DrawTextWithGlowEntry;
+// Set during menu background painting so text hooks know to adjust text color
+thread_local BOOL g_menuDarkBackground;
+// Set when GetThemeColor returns a Menu text color, so the next text draw can adjust
+thread_local BOOL g_menuTextColorQueried;
 
 typedef HRESULT(WINAPI* pDrawTextWithGlow)(HDC hdcMem, wchar_t const* pszText, unsigned cch, RECT* prc, DWORD dwFlags, COLORREF crText,
                                           COLORREF crGlow, unsigned nGlowRadius, unsigned nGlowIntensity, BOOL fPreMultiply,
@@ -609,6 +613,30 @@ std::wstring GetWindowClass(HWND hWnd)
 BOOL IsWindowClass(HWND hWnd, LPCWSTR className)
 {
     return GetWindowClass(hWnd) == className;
+}
+
+// Sample the background pixel behind a text rect to determine appropriate text color.
+// Returns the adjusted text color: white if bg is dark, black if bg is light,
+// or the original color if contrast is already sufficient.
+static COLORREF AdjustTextColorForBackground(HDC hdc, COLORREF textColor, LPCRECT pRect)
+{
+    INT sampleX = pRect->left + 2;
+    INT sampleY = (pRect->top + pRect->bottom) / 2;
+    COLORREF bgPixel = GetPixel(hdc, sampleX, sampleY);
+    if (bgPixel == CLR_INVALID)
+        return textColor;
+
+    UINT textLum = (GetRValue(textColor) * 299 + GetGValue(textColor) * 587 + GetBValue(textColor) * 114) / 1000;
+    UINT bgLum = (GetRValue(bgPixel) * 299 + GetGValue(bgPixel) * 587 + GetBValue(bgPixel) * 114) / 1000;
+
+    // Dark text on dark background -> white text
+    if (textLum < 128 && bgLum < 128)
+        return RGB(255, 255, 255);
+    // Light text on light background -> black text
+    if (textLum >= 128 && bgLum >= 128)
+        return RGB(0, 0, 0);
+
+    return textColor;
 }
 
 BOOL IsWindowCloaked(HWND hwnd) {
@@ -1062,14 +1090,22 @@ INT WINAPI HookedDrawTextW(HDC hdc, LPCWSTR lpchText, INT cchText, LPRECT lprc, 
         SetMapMode(hDC, GetMapMode(hdc));
 
         COLORREF TextColor = GetTextColor(hdc);
+
+        // Ensure menu text contrasts with its background (handles mixed light/dark menus
+        // and custom start menus like Open-Shell)
+        if (g_menuDarkBackground || g_menuTextColorQueried) {
+            g_menuTextColorQueried = FALSE;
+            TextColor = AdjustTextColorForBackground(hdc, TextColor, lprc);
+        }
+
         COLORREF GlowColor = 0;
         UINT GlowIntensity = 0;
         UINT GlowRadius = 0;
         BOOL Premultiply = FALSE;
-        
+
         // Glow blends with Desktop folders list view shadowed texts
         // creating a very opaque effect
-        /* 
+        /*
         GlowColor = ComputeGlowHSL(textcolor);
         GlowIntensity = GlowColor ? 32 : GlowIntensity;
         GlowRadius = GlowIntensity ? 2 : GlowRadius;
@@ -1087,6 +1123,19 @@ INT WINAPI HookedDrawTextW(HDC hdc, LPCWSTR lpchText, INT cchText, LPRECT lprc, 
         EndBufferedPaint(pbuffer, TRUE);
         g_DrawTextWithGlowEntry = FALSE;
         return (SUCCEEDED(hr)) ? TRUE : DrawTextW_orig(hdc, lpchText, cchText, lprc, format);
+    }
+
+    // Fallthrough when BeginBufferedPaint fails - ensure menu text contrast
+    if (g_menuDarkBackground || g_menuTextColorQueried) {
+        g_menuTextColorQueried = FALSE;
+        COLORREF tc = GetTextColor(hdc);
+        COLORREF adjusted = AdjustTextColorForBackground(hdc, tc, lprc);
+        if (adjusted != tc) {
+            SetTextColor(hdc, adjusted);
+            auto ret = DrawTextW_orig(hdc, lpchText, cchText, lprc, format);
+            SetTextColor(hdc, tc);
+            return ret;
+        }
     }
     return DrawTextW_orig(hdc, lpchText, cchText, lprc, format);
 }
@@ -1196,6 +1245,14 @@ BOOL WINAPI HookedExtTextOutW(
     COLORREF highlightSysClr = GetSysColor(COLOR_HIGHLIGHT);
 
     origTextColor = (options == ETO_OPAQUE && !lpString) ? origBkColor : origTextColor;
+
+    // Ensure menu text contrasts with its background (handles mixed light/dark menus
+    // and custom start menus like Open-Shell)
+    if ((g_menuDarkBackground || g_menuTextColorQueried) && lprect) {
+        g_menuTextColorQueried = FALSE;
+        origTextColor = AdjustTextColorForBackground(hdc, origTextColor, lprect);
+    }
+
     SetBkMode(memDC, TRANSPARENT);
 
     RECT pRect;
@@ -1306,6 +1363,10 @@ HRESULT WINAPI HookedDrawThemeTextEx(HTHEME hTheme, HDC hdc, INT iPartId, INT iS
             COLORREF TextColor = pOptions->crText;
             GetThemeColor(hTheme, iPartId, iStateId, TMT_TEXTCOLOR, &TextColor);
 
+            // Ensure menu text contrasts with actual background (sample from original hdc)
+            if (ThemeClassName == L"Menu")
+                TextColor = AdjustTextColorForBackground(hdc, TextColor, pRect);
+
             COLORREF GlowColor = 0;
             UINT GlowIntensity = 0;
             UINT GlowRadius = 0;
@@ -1331,6 +1392,18 @@ HRESULT WINAPI HookedDrawThemeTextEx(HTHEME hTheme, HDC hdc, INT iPartId, INT iS
             EndBufferedPaint(pbuffer, TRUE);
             g_DrawTextWithGlowEntry = FALSE;
             return (SUCCEEDED(hr)) ? TRUE : FALSE;
+        }
+    }
+    // Fallthrough: for Menu class, ensure text contrasts with background
+    if (ThemeClassName == L"Menu" && pOptions) {
+        COLORREF textColor = 0;
+        GetThemeColor(hTheme, iPartId, iStateId, TMT_TEXTCOLOR, &textColor);
+        COLORREF adjusted = AdjustTextColorForBackground(hdc, textColor, pRect);
+        if (adjusted != textColor) {
+            DTTOPTS modifiedOptions = *pOptions;
+            modifiedOptions.crText = adjusted;
+            modifiedOptions.dwFlags |= DTT_TEXTCOLOR;
+            return DrawThemeTextEx_orig(hTheme, hdc, iPartId, iStateId, pszText, cchText, dwTextFlags, (LPRECT)pRect, &modifiedOptions);
         }
     }
     return DrawThemeTextEx_orig(hTheme, hdc, iPartId, iStateId, pszText, cchText, dwTextFlags, (LPRECT)pRect, pOptions);
@@ -1514,9 +1587,9 @@ static COLORREF GetCustomSysColor(INT nIndex)
         return RGB(32, 32, 32);
     else if (nIndex == COLOR_WINDOWFRAME || nIndex == COLOR_BTNHIGHLIGHT)
         return RGB(64, 64, 64);
-    else if (nIndex == COLOR_MENUTEXT && g_settings.ForceBlackMenuText)
-        return RGB(0, 0, 0);
-    else if (nIndex == COLOR_MENUTEXT || nIndex == COLOR_CAPTIONTEXT ||
+    else if (nIndex == COLOR_MENUTEXT)
+        return RGB(0, 0, 0); // Keep original dark — rendering hooks handle contrast for dark menu backgrounds
+    else if (nIndex == COLOR_CAPTIONTEXT ||
              nIndex == COLOR_BTNTEXT || nIndex == COLOR_INFOTEXT || nIndex == COLOR_HIGHLIGHTTEXT)
         return RGB(220, 220, 220);
     else if (nIndex == COLOR_WINDOWTEXT)
@@ -1633,12 +1706,6 @@ HRESULT WINAPI HookedGetThemeBitmap(
 HRESULT WINAPI HookedGetColorTheme(HTHEME hTheme, INT iPartId, INT iStateId, INT iPropId, COLORREF *pColor)
 {
     HRESULT hr = GetThemeColor_orig(hTheme, iPartId, iStateId, iPropId, pColor);
-
-    // When ForceBlackMenuText is enabled, return the original theme text
-    // colors without dark mode conversion. Fixes white-on-light text in
-    // custom Win7 start menus (Open-Shell, StartAllBack, etc.)
-    if (g_settings.ForceBlackMenuText && iPropId == TMT_TEXTCOLOR)
-        return hr;
 
     std::wstring ThemeClassName = GetThemeClass(hTheme);
 
@@ -1766,14 +1833,13 @@ HRESULT WINAPI HookedGetColorTheme(HTHEME hTheme, INT iPartId, INT iStateId, INT
     
     else if (ThemeClassName == L"Menu" && iPropId == TMT_TEXTCOLOR)
     {
-        if (iPartId == MENU_BARITEM && (iStateId != MBI_DISABLED && iStateId != MBI_DISABLEDPUSHED)) {
-            *pColor = (g_IsSysThemeDarkMode && *pColor == RGB(0, 0, 0)) ? RGB(255, 255, 255) : *pColor;
-            return S_OK;
-        }
-        else if ((iPartId == MENU_POPUPITEM || iPartId == 27) && (iStateId != 3 && iStateId != 4)) {
-            *pColor = (g_IsSysThemeDarkMode && *pColor == RGB(0, 0, 0)) ? RGB(255, 255, 255) : *pColor;
-            return S_OK;
-        }
+        // Don't modify Menu text colors here — we don't have a DC to check the
+        // actual background. Instead, text rendering hooks (DrawThemeTextEx,
+        // DrawTextW, ExtTextOutW) sample the real background and adjust contrast.
+        // This preserves correct dark text for custom start menus (Open-Shell, etc.)
+        // with light backgrounds, while the rendering hooks flip to white for
+        // standard dark menus.
+        g_menuTextColorQueried = TRUE;
     }
     else if (ThemeClassName == L"Menu" && (iPropId == TMT_FILLCOLOR || iPropId == TMT_FILLCOLORHINT))
     {
@@ -4756,7 +4822,8 @@ BOOL CThemeCache::CacheMenuItem(HDC hdc, INT iPartId, INT iStateId, INT indexSta
         pRenderTarget->FillRoundedRectangle(&Rect, fillBrush.Get());
     }
     else if (iPartId == MENU_POPUPSEPARATOR) {
-        D2D1_COLOR_F lineColor = (g_IsSysThemeDarkMode) ? MyD2D1Color(96, 255, 255, 255) : MyD2D1Color(64, 0, 0, 0);
+        // Always use light separator since menu backgrounds are always dark when mod is active
+        D2D1_COLOR_F lineColor = MyD2D1Color(96, 255, 255, 255);
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> lineBrush;
         pRenderTarget->CreateSolidColorBrush(lineColor, &lineBrush);
 
@@ -4948,8 +5015,12 @@ HRESULT WINAPI HookedDrawThemeBackground(
     INT iStateId,
     LPCRECT pRect,
     LPCRECT pClipRect)
-{    
+{
     std::wstring ThemeClassName = GetThemeClass(hTheme);
+
+    // Reset menu dark background flag when painting non-menu backgrounds
+    if (ThemeClassName != L"Menu")
+        g_menuDarkBackground = FALSE;
 
     if (ThemeClassName == L"ScrollBar")
     {
@@ -5120,9 +5191,10 @@ HRESULT WINAPI HookedDrawThemeBackground(
         if (pClipRect)
             IntersectRect(&clipRect, pRect, pClipRect);
         FillRect(hdc, &clipRect, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        g_menuDarkBackground = TRUE;
         return S_OK;
     }
-    else if (ThemeClassName == L"Menu" && (iPartId == MENU_POPUPBACKGROUND || iPartId == MENU_POPUPBORDERS || iPartId == MENU_POPUPGUTTER || 
+    else if (ThemeClassName == L"Menu" && (iPartId == MENU_POPUPBACKGROUND || iPartId == MENU_POPUPBORDERS || iPartId == MENU_POPUPGUTTER ||
             ((iPartId == MENU_POPUPITEM || iPartId == 27) && iStateId != MPI_HOT)))
     {
         RECT clipRect{*pRect};
@@ -5135,6 +5207,7 @@ HRESULT WINAPI HookedDrawThemeBackground(
             FillRect(hdc, &clipRect, brush);
             DeleteObject(brush);
         }
+        g_menuDarkBackground = TRUE;
         return S_OK;
     }
     else if (ThemeClassName == L"Toolbar" && iPartId == THEMECLS_COMMONPROPS_PART) {
